@@ -60,14 +60,16 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: telegram
-          key: telegram-clean-${{ runner.os }}-${{ steps.patches_key.outputs.key }}
+          key: telegram-13.2.2-b4617df5-clean-${{ runner.os }}-${{ steps.patches_key.outputs.key }}
 
       - name: Clone Telegram with submodules
         if: steps.cache_telegram.outputs.cache-hit != 'true'
         run: |
           set -e
-          git clone --recursive --depth 1 https://github.com/DrKLO/Telegram.git telegram
+          git clone --recursive --depth 1 https://github.com/mehranlatifi83/Telegram.git telegram
           cd telegram
+          git fetch --depth 1 origin b4617df530dee4bcc7411b5ed6be94386d8f5434
+          git checkout FETCH_HEAD
           git submodule sync --recursive
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
           if [ ! -f TMessagesProj/lib/jlatexmath/jlatexmath/build.gradle ] && [ ! -f TMessagesProj/lib/jlatexmath/build.gradle ]; then
@@ -80,7 +82,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: telegram
-          key: telegram-clean-${{ runner.os }}-${{ steps.patches_key.outputs.key }}
+          key: telegram-13.2.2-b4617df5-clean-${{ runner.os }}-${{ steps.patches_key.outputs.key }}
 
       # When the clone came from cache, submodules may be missing files if the
       # original clone was interrupted; refresh them just in case.
@@ -182,6 +184,8 @@ jobs:
           fi
 
       - name: Apply a11y patches
+        env:
+          A11Y_SKIP_MEHRAN: "1"
         run: |
           set -e
           A11Y="patches-repo/scripts/apply-a11y.py"

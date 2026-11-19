@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
-"""Apply accessibility patches to cloned Telegram tree (12.10.6 baseline) (cwd parent of telegram/).
+"""Apply project accessibility patches to Telegram 13.2.2 (cwd parent of telegram/).
 
-Step 0 applies scripts/mehran-a11y.patch: the accessibility work of the
-mehranlatifi83/Telegram fork (12.10.5 release), MINUS its download/upload percentage
-announcement (this project has its own) and MINUS its GitHub self-updater. Everything
-else in this file then runs on top of it.
-
-This revision is intentionally based on v10 in full. It preserves v10 patches and only
-adds the requested small-file 3-state setting, exact progress steps, fresh-install
-auto-download OFF defaults, and private-chat support for Go to first message.
+The CI build uses Mehran Latifi's accessibility fork at commit
+b4617df530dee4bcc7411b5ed6be94386d8f5434, which already includes its own 13.2.2
+patch set. Set A11Y_SKIP_MEHRAN=1 in CI to avoid applying the older bundled patch
+again. The remaining project-specific patches are applied by this script.
 
 Portable: works with GitHub Actions (patches-repo/scripts) or local kit (scripts/).
-When DrKLO/Telegram updates, re-run this script on a fresh clone.
+When Telegram updates, pin a tested fork commit and re-run this script on a fresh clone.
 """
 from pathlib import Path
 import re
