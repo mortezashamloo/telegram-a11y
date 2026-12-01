@@ -347,6 +347,11 @@ jobs:
           else
             echo "no android.defaults.buildfeatures.buildconfig line (fine for older sources)"
           fi
+          # Retry flaky dependency downloads: one bad response from
+          # plugins.gradle.org fails settings plugin resolution outright
+          # ("Could not find kotlin-stdlib", run #234 armeabi-v7a).
+          grep -q 'org.gradle.internal.repository.max.tentatives' gradle.properties || printf '\norg.gradle.internal.repository.max.tentatives=5\norg.gradle.internal.repository.initial.backoff=1000\n' >> gradle.properties
+          echo "dependency-download retries enabled"
 
       # mehran-a11y.patch also updates the twidget SUBMODULE pointer (21f54c1 ->
       # 53603441, official commit "Say what a screen reader finds in a widget"),
