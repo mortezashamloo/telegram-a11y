@@ -23,27 +23,124 @@ on:
         required: false
       release_description:
         type: string
-        description: 'Release Description (Change Log - optional)'
+        description: 'Release Description (Change Log - optional; type \n for a new line)'
         default: ''
         required: false
+      versions:
+        type: choice
+        description: 'Which APKs to build'
+        options:
+          - 'all'
+          - 'universal'
+          - 'arm64-v8a (arm8a)'
+          - 'armeabi-v7a (arm7)'
+        default: 'all'
+        required: true
+      telegram_ref:
+        type: string
+        description: 'Telegram source version: a commit or branch. Default = the tested 13.4.0 (7371). Type master for the newest (the accessibility patch may not fit it yet)'
+        default: '378037ad3c81fe838d8e16fbf3af0b4b58e9f0df'
+        required: false
+
+# needed to create the release and upload the APKs to it
+permissions:
+  contents: write
 
 jobs:
+  # Runs first and quickly: a wrong or already used release tag is found now, not after the long builds.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - name: Choose which APKs to build
+        id: pick
+        env:
+          VERSIONS: ${{ inputs.versions }}
+        run: |
+          set -e
+          U='{"name":"universal","abi":""'
+          A='{"name":"arm64-v8a","abi":"arm64-v8a"'
+          V='{"name":"armeabi-v7a","abi":"armeabi-v7a"'
+          # "primary" marks the one build that also saves the Telegram clone cache and the keystore
+          case "$VERSIONS" in
+            "universal")           LIST="$U,\"primary\":true}" ;;
+            "arm64-v8a (arm8a)")   LIST="$A,\"primary\":true}" ;;
+            "armeabi-v7a (arm7)")  LIST="$V,\"primary\":true}" ;;
+            *)                     LIST="$U,\"primary\":true},$A,\"primary\":false},$V,\"primary\":false}" ;;
+          esac
+          echo "matrix=[$LIST]" >> "$GITHUB_OUTPUT"
+          echo "Building: ${VERSIONS:-all}"
+
+      - name: Check release settings
+        if: ${{ inputs.create_release == 'Yes' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -e
+          TAG="$RELEASE_TAG"
+          if [ -z "$TAG" ]; then
+            TAG="v${GITHUB_RUN_NUMBER}"
+            echo "No tag typed: the tag will be $TAG"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._+-]*$'; then
+            echo "ERROR: the tag '$TAG' has characters that are not allowed. Use letters, digits, dot, dash or underscore."
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ERROR: a release with the tag '$TAG' already exists. Type another tag, or delete that release first."
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "ERROR: the tag '$TAG' already exists in the repository. Type another tag, or delete that tag first."
+            exit 1
+          fi
+          echo "Release tag '$TAG' is free."
+
+  # The builds chosen in 'versions' run in parallel: universal (all CPU types), arm64-v8a ("arm8a") and armeabi-v7a ("arm7").
   build:
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 180
-    permissions:
-      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.matrix) }}
 
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v4
         with:
           path: patches-repo
+      # a11y-fork: the three big kit files (patch engine ~510 KB, mehran patch ~1.3 MB,
+      # app logo ~976 KB) are too big for the GitHub web editor and live in the kit
+      # source repo telegram-accessible. They are fetched at build time, pinned to a
+      # commit so builds stay reproducible.
+      - name: Fetch big kit files (engine, mehran patch, logo)
+        env:
+          KIT_SRC: bb36f58a73f5b485528824f897fb0a484761b535
+        run: |
+          set -e
+          BASE="https://raw.githubusercontent.com/mortezashamloo/telegram-accessible/$KIT_SRC/scripts"
+          fetch() {
+            curl -fsSL --retry 3 -o "patches-repo/scripts/$1" "$BASE/$1"
+            echo "fetched $1 ($(wc -c < "patches-repo/scripts/$1") bytes)"
+          }
+          fetch apply-a11y.py
+          fetch mehran-a11y.patch
+          fetch logo.png
+          if [ "$(wc -c < patches-repo/scripts/apply-a11y.py)" -lt 400000 ]; then echo "ERROR: apply-a11y.py too small"; exit 1; fi
+          if [ "$(wc -c < patches-repo/scripts/mehran-a11y.patch)" -lt 1000000 ]; then echo "ERROR: mehran-a11y.patch too small"; exit 1; fi
+          if [ "$(wc -c < patches-repo/scripts/logo.png)" -lt 500000 ]; then echo "ERROR: logo.png too small"; exit 1; fi
+          echo "All big kit files OK"
 
       # a11y-fork: cache key based on patch scripts, so a changed
       # apply-a11y.py / patches/* invalidates the Telegram clone cache.
       - name: Compute patches cache key
         id: patches_key
+        env:
+          TG_REF: ${{ inputs.telegram_ref }}
         run: |
           set -e
           KEY=$(find patches-repo/scripts patches-repo/patches -type f \( -name '*.py' -o -name '*.patch' -o -name '*.java' \) -print0 2>/dev/null \
@@ -51,6 +148,14 @@ jobs:
           if [ -z "$KEY" ]; then KEY="nopatches"; fi
           echo "key=$KEY" >> "$GITHUB_OUTPUT"
           echo "Patches cache key: $KEY"
+          # the cached clean clone is for one exact Telegram version; a branch name keeps moving, so it is never cached
+          TG_REF="${TG_REF:-master}"
+          if printf '%s' "$TG_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ref=$(printf '%s' "$TG_REF" | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=branch-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Telegram source: $TG_REF"
 
       # The cache holds the CLEAN clone only (saved right after cloning, before any patch).
       # Saving the patched tree made a rebuild of the same scripts run apply-a11y.py twice
@@ -60,16 +165,21 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: telegram
-          key: telegram-13.2.2-b4617df5-clean-${{ runner.os }}-${{ steps.patches_key.outputs.key }}
+          key: telegram-clean-${{ runner.os }}-${{ steps.patches_key.outputs.ref }}-${{ steps.patches_key.outputs.key }}
 
       - name: Clone Telegram with submodules
         if: steps.cache_telegram.outputs.cache-hit != 'true'
+        env:
+          TG_REF: ${{ inputs.telegram_ref }}
         run: |
           set -e
-          git clone --recursive --depth 1 https://github.com/mehranlatifi83/Telegram.git telegram
+          TG_REF="${TG_REF:-master}"
+          git init -q telegram
           cd telegram
-          git fetch --depth 1 origin b4617df530dee4bcc7411b5ed6be94386d8f5434
-          git checkout FETCH_HEAD
+          git remote add origin https://github.com/DrKLO/Telegram.git
+          git fetch --depth 1 origin "$TG_REF"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='Telegram source: %h %ad %s' --date=short
           git submodule sync --recursive
           git submodule update --init --recursive --depth 1 || git submodule update --init --recursive
           if [ ! -f TMessagesProj/lib/jlatexmath/jlatexmath/build.gradle ] && [ ! -f TMessagesProj/lib/jlatexmath/build.gradle ]; then
@@ -78,11 +188,11 @@ jobs:
           fi
 
       - name: Save clean Telegram clone to cache
-        if: steps.cache_telegram.outputs.cache-hit != 'true'
+        if: steps.cache_telegram.outputs.cache-hit != 'true' && matrix.primary == true
         uses: actions/cache/save@v4
         with:
           path: telegram
-          key: telegram-13.2.2-b4617df5-clean-${{ runner.os }}-${{ steps.patches_key.outputs.key }}
+          key: telegram-clean-${{ runner.os }}-${{ steps.patches_key.outputs.ref }}-${{ steps.patches_key.outputs.key }}
 
       # When the clone came from cache, submodules may be missing files if the
       # original clone was interrupted; refresh them just in case.
@@ -150,10 +260,10 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             telegram/.gradle
-          key: gradle-${{ runner.os }}-${{ steps.patches_key.outputs.key }}-${{ hashFiles('telegram/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-${{ runner.os }}-${{ matrix.name }}-${{ steps.patches_key.outputs.key }}-${{ hashFiles('telegram/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
-            gradle-${{ runner.os }}-${{ steps.patches_key.outputs.key }}-
-            gradle-${{ runner.os }}-
+            gradle-${{ runner.os }}-${{ matrix.name }}-${{ steps.patches_key.outputs.key }}-
+            gradle-${{ runner.os }}-${{ matrix.name }}-
 
       - name: Inject API credentials
         env:
@@ -184,8 +294,6 @@ jobs:
           fi
 
       - name: Apply a11y patches
-        env:
-          A11Y_SKIP_MEHRAN: "1"
         run: |
           set -e
           A11Y="patches-repo/scripts/apply-a11y.py"
@@ -207,9 +315,7 @@ jobs:
           done
 
           python3 patches-repo/scripts/apply-a11y.py
-          if [ -f "$PWD/patches-repo/scripts/slim-arm64.py" ]; then
-            python3 "$PWD/patches-repo/scripts/slim-arm64.py" || true
-          fi
+          # slim-arm64.py is not run here: the CPU type of each build is chosen by the matrix below
 
       - name: Unique package id + private signing (Play Protect)
         env:
@@ -263,20 +369,71 @@ jobs:
           PY
           grep -n "^APP_PACKAGE" telegram/gradle.properties
 
+      - name: Warn if there is no fixed signing key
+        env:
+          A11Y_KEYSTORE_BASE64: ${{ secrets.A11Y_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$A11Y_KEYSTORE_BASE64" ]; then
+            echo "::warning::A11Y_KEYSTORE_BASE64 is not set, so each build may be signed with a different key and you could not update from one to another. Save the keystore as that secret first."
+          fi
+
+      # Builds for one CPU type only: the app module keeps just that ABI, and the native library is built for it only.
+      - name: Limit this build to one CPU type
+        if: ${{ matrix.abi != '' }}
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          abi = os.environ["ABI"]
+          app = "telegram/TMessagesProj_App/build.gradle"
+          t = open(app, encoding="utf-8").read()
+          old = 'abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"'
+          if t.count(old) < 1:
+              raise SystemExit("ERROR: the abiFilters line was not found in TMessagesProj_App/build.gradle (Telegram changed it)")
+          open(app, "w", encoding="utf-8").write(t.replace(old, 'abiFilters "%s"' % abi))
+          print("app module: only", abi)
+          lib = "telegram/TMessagesProj/build.gradle"
+          s = open(lib, encoding="utf-8").read()
+          m = re.search(r"^([ \t]*)arguments '-DANDROID_STL=c\+\+_static'[^\n]*\n", s, re.M)
+          if m:
+              s = s[:m.end()] + m.group(1) + 'abiFilters "%s"\n' % abi + s[m.end():]
+              open(lib, "w", encoding="utf-8").write(s)
+              print("native library: only", abi)
+          else:
+              print("NOTE: the native build line was not found; the library is built for every CPU type and only", abi, "is packaged")
+          PY
+
       - name: Build APK
         working-directory: telegram
         run: |
-          set -e
+          set -e -o pipefail
           chmod +x gradlew
-          if ./gradlew :TMessagesProj_App:assembleAfatRelease --stacktrace --no-daemon; then
+          if ./gradlew :TMessagesProj_App:assembleAfatRelease --stacktrace --no-daemon 2>&1 | tee "$RUNNER_TEMP/gradle-release.log"; then
             echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
           else
             echo "Release failed — falling back to afatDebug"
-            ./gradlew :TMessagesProj_App:assembleAfatDebug --stacktrace --no-daemon
+            ./gradlew :TMessagesProj_App:assembleAfatDebug --stacktrace --no-daemon 2>&1 | tee "$RUNNER_TEMP/gradle-debug.log"
             echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
           fi
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+
+      # When the build fails, the log itself is hard to get at: show the compile errors as annotations on the run page
+      - name: Show build errors
+        if: ${{ failure() }}
+        run: |
+          for f in "$RUNNER_TEMP/gradle-debug.log" "$RUNNER_TEMP/gradle-release.log"; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            grep -E "error:|What went wrong|Execution failed|cannot find symbol|Could not " "$f" | head -10 | while IFS= read -r line; do
+              echo "::error::${line:0:400}"
+            done
+            grep -E "^Caused by|symbol:|location:" "$f" | head -10 | while IFS= read -r line; do
+              echo "::notice::${line:0:400}"
+            done
+            break
+          done
 
       - name: Find APK
         id: apk
@@ -291,12 +448,34 @@ jobs:
           echo "path=$APK" >> "$GITHUB_OUTPUT"
           echo "Found APK: $APK"
           ls -lh "$APK"
+          mkdir -p dist
+          cp "$APK" "dist/telegram-accessible-${{ matrix.name }}.apk"
+          echo "$BUILD_VARIANT" > "dist/variant-${{ matrix.name }}.txt"
+
+      - name: Check the CPU types inside the APK
+        env:
+          WANT: ${{ matrix.abi }}
+        run: |
+          set -e
+          FOUND=$(unzip -l "dist/telegram-accessible-${{ matrix.name }}.apk" | grep -oE 'lib/(armeabi-v7a|arm64-v8a|x86_64|x86)/' | sort -u | sed 's#lib/##; s#/##' | tr '\n' ' ')
+          echo "CPU types in this APK: $FOUND"
+          if [ -n "$WANT" ] && [ "$FOUND" != "$WANT " ]; then
+            echo "ERROR: this build should contain only $WANT but contains: $FOUND"
+            exit 1
+          fi
 
       - name: Prepare Keystore File for Artifact
-        if: always()
+        if: ${{ always() && matrix.primary == true }}
         run: |
           mkdir -p telegram/TMessagesProj/config
-          KEYSTORE_FILE=$(find telegram -name "*.keystore" 2>/dev/null | head -n 1)
+          KEYSTORE_FILE=""
+          for f in telegram/TMessagesProj/config/release.keystore telegram/TMessagesProj/config/a11y-release.keystore; do
+            if [ -f "$f" ]; then KEYSTORE_FILE="$f"; break; fi
+          done
+          if [ -z "$KEYSTORE_FILE" ]; then
+            # no "| head": with pipefail it can end the step with an error when find has more than one hit
+            KEYSTORE_FILE=$(find telegram -name "*.keystore" -print -quit 2>/dev/null || true)
+          fi
           if [ -n "$KEYSTORE_FILE" ] && [ -f "$KEYSTORE_FILE" ]; then
             echo "Found keystore at $KEYSTORE_FILE, copying to default path..."
             cp "$KEYSTORE_FILE" telegram/TMessagesProj/config/a11y-release.keystore
@@ -306,7 +485,7 @@ jobs:
           fi
 
       - name: Upload keystore (save once as secret for updates)
-        if: always()
+        if: ${{ always() && matrix.primary == true }}
         uses: actions/upload-artifact@v4
         with:
           name: a11y-release-keystore
@@ -317,18 +496,76 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: telegram-accessible-arm64
-          path: ${{ steps.apk.outputs.path }}
+          name: telegram-accessible-${{ matrix.name }}
+          path: dist/*
           if-no-files-found: error
           retention-days: 14
 
-      - name: Create GitHub Release
-        if: ${{ inputs.create_release == 'Yes' }}
-        uses: softprops/action-gh-release@v2
+  # Only when create_release = Yes and every chosen build worked: one release with those APKs.
+  release:
+    needs: build
+    if: ${{ inputs.create_release == 'Yes' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the APKs
+        uses: actions/download-artifact@v4
         with:
-          tag_name: ${{ inputs.tag_name != '' && inputs.tag_name || format('v{0}', github.run_number) }}
-          name: ${{ inputs.release_title != '' && inputs.release_title || (inputs.tag_name != '' && inputs.tag_name || format('Release v{0}', github.run_number)) }}
-          body: ${{ inputs.release_description != '' && inputs.release_description || 'Automatic build release.' }}
-          draft: false
-          prerelease: false
-          files: ${{ steps.apk.outputs.path }}
+          pattern: telegram-accessible-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release with the APKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+          RELEASE_TITLE: ${{ inputs.release_title }}
+          RELEASE_NOTES: ${{ inputs.release_description }}
+        run: |
+          set -e
+          ls -l dist
+          TAG="$RELEASE_TAG"
+          if [ -z "$TAG" ]; then
+            TAG="v${GITHUB_RUN_NUMBER}"
+          fi
+          TITLE="$RELEASE_TITLE"
+          if [ -z "$TITLE" ]; then
+            if [ -n "$RELEASE_TAG" ]; then TITLE="$RELEASE_TAG"; else TITLE="Release v${GITHUB_RUN_NUMBER}"; fi
+          fi
+          # a typed \n becomes a real new line
+          NOTES="${RELEASE_NOTES//\\n/$'\n'}"
+          if [ -z "$NOTES" ]; then
+            NOTES="Automatic build release."$'\n\n'"Which file? arm64-v8a: most phones made from about 2017 on. armeabi-v7a: older 32-bit phones. universal: works on every phone (bigger file)."
+          fi
+          FILES=()
+          DEBUG=""
+          for NAME in universal arm64-v8a armeabi-v7a; do
+            SRC="dist/telegram-accessible-${NAME}.apk"
+            if [ ! -f "$SRC" ]; then
+              echo "$SRC was not built in this run (not chosen), skipped"
+              continue
+            fi
+            OUT="telegram-accessible-${TAG}-${NAME}.apk"
+            cp "$SRC" "$OUT"
+            FILES+=("$OUT")
+            if grep -q debug "dist/variant-${NAME}.txt" 2>/dev/null; then
+              DEBUG="$DEBUG $NAME"
+            fi
+          done
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "ERROR: no APK found to put in the release"
+            exit 1
+          fi
+          EXTRA=()
+          if [ -n "$DEBUG" ]; then
+            NOTES="$NOTES"$'\n\n'"Note: the release build failed for:$DEBUG, so those APKs are debug builds."
+            EXTRA+=(--prerelease)
+          fi
+          gh release create "$TAG" "${FILES[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            "${EXTRA[@]}"
+          URL=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
+          echo "Release created: $URL"
+          echo "Release created: $URL" >> "$GITHUB_STEP_SUMMARY"
