@@ -368,11 +368,18 @@ jobs:
           if [ -z "$SHA" ]; then
             SHA=5360344127935e7ec9167e9e11119adbff6f4c49
           fi
-          if git -C telegram/TMessagesProj/jni/twidget/twidget checkout -q "$SHA"; then
-            echo "twidget submodule pinned to $SHA"
+          SUB=telegram/TMessagesProj/jni/twidget/twidget
+          if git -C "$SUB" checkout -q "$SHA" 2>/dev/null; then
+            echo "twidget submodule pinned to $SHA (already present)"
           else
-            echo "NOTE: twidget checkout at $SHA failed; keeping the upstream pin"
+            # The submodule is cloned with --depth 1 and only contains the
+            # upstream pin, so the patched commit must be fetched explicitly
+            # first (run #235 failed exactly here, silently).
+            git -C "$SUB" fetch --depth 1 origin "$SHA"
+            git -C "$SUB" checkout -q "$SHA"
+            echo "twidget submodule fetched and pinned to $SHA"
           fi
+          echo "twidget HEAD is now: $(git -C "$SUB" rev-parse HEAD)"
 
       - name: Unique package id + private signing (Play Protect)
         env:
