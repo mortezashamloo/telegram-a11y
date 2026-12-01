@@ -221,15 +221,20 @@ jobs:
           packages: 'platform-tools build-tools;36.0.0 platforms;android-36'
 
       # a11y-fork: cache Android NDK + CMake — downloading these is one of
-      # the slowest parts of the job.
+      # the slowest parts of the job. 28.2.13676358 (r28c) is AGP 9's default
+      # NDK, which the media3 :media:lib-effect-ndk module requests; installing
+      # it up front stops AGP from downloading it in the middle of the build,
+      # where one flaky download fails the whole configuration with
+      # "Archive is not a ZIP archive" (seen in run #233).
       - name: Cache Android NDK + CMake
         id: cache_ndk
         uses: actions/cache@v4
         with:
           path: |
             ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+            ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
             ${{ env.ANDROID_HOME }}/cmake/3.22.1
-          key: android-ndk-27.2.12479018-cmake-3.22.1-${{ runner.os }}
+          key: android-ndk-27.2.12479018-28.2.13676358-cmake-3.22.1-${{ runner.os }}
 
       - name: Install SDK components
         run: |
@@ -239,6 +244,13 @@ jobs:
             sdkmanager --install "ndk;27.2.12479018"
           else
             echo "NDK 27.2.12479018 restored from cache"
+          fi
+          # AGP 9 defaults to r28c and the media3 modules need it; have it ready
+          # so no mid-build download can fail the configuration.
+          if [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+            sdkmanager --install "ndk;28.2.13676358" || sdkmanager --install "ndk;28.2.13676358"
+          else
+            echo "NDK 28.2.13676358 restored from cache"
           fi
           if [ ! -d "$ANDROID_HOME/cmake/3.22.1" ]; then
             sdkmanager --install "cmake;3.22.1"
@@ -252,18 +264,20 @@ jobs:
 
       # a11y-fork: cache Gradle caches + wrapper. Huge speed-up on rebuilds.
       # The key includes the patches hash so the Gradle build cache is
-      # invalidated when the applied source changes.
-      - name: Cache Gradle
-        uses: actions/cache@v4
+      # invalidated when the applied source changes. Restore and save are
+      # separate steps and the save only runs after a successful build, so a
+      # killed build can never poison the cache with partial downloads.
+      - name: Restore Gradle cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
             telegram/.gradle
-          key: gradle-${{ runner.os }}-${{ matrix.name }}-${{ steps.patches_key.outputs.key }}-${{ hashFiles('telegram/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-v2-${{ runner.os }}-${{ matrix.name }}-${{ steps.patches_key.outputs.key }}-${{ hashFiles('telegram/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
-            gradle-${{ runner.os }}-${{ matrix.name }}-${{ steps.patches_key.outputs.key }}-
-            gradle-${{ runner.os }}-${{ matrix.name }}-
+            gradle-v2-${{ runner.os }}-${{ matrix.name }}-${{ steps.patches_key.outputs.key }}-
+            gradle-v2-${{ runner.os }}-${{ matrix.name }}-
 
       - name: Inject API credentials
         env:
@@ -472,6 +486,19 @@ jobs:
             done
             break
           done
+
+      # Cache the Gradle downloads and build outputs only after a successful
+      # build: a killed gradle process leaves partial artifacts behind that
+      # would break the next configuration (restore step above).
+      - name: Save Gradle cache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            telegram/.gradle
+          key: gradle-v2-${{ runner.os }}-${{ matrix.name }}-${{ steps.patches_key.outputs.key }}-${{ hashFiles('telegram/gradle/wrapper/gradle-wrapper.properties') }}
 
       - name: Find APK
         id: apk
