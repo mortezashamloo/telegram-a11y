@@ -218,7 +218,7 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           accept-android-sdk-licenses: true
-          packages: 'platform-tools build-tools;35.0.0 platforms;android-35'
+          packages: 'platform-tools build-tools;36.0.0 platforms;android-36'
 
       # a11y-fork: cache Android NDK + CMake — downloading these is one of
       # the slowest parts of the job.
@@ -234,7 +234,7 @@ jobs:
       - name: Install SDK components
         run: |
           set -e
-          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
           if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ]; then
             sdkmanager --install "ndk;27.2.12479018"
           else
@@ -316,6 +316,23 @@ jobs:
 
           python3 patches-repo/scripts/apply-a11y.py
           # slim-arm64.py is not run here: the CPU type of each build is chosen by the matrix below
+
+      # Telegram 13.4.0 builds with AGP 9.5.2 (pinned in buildSrc) + Gradle 9.9.2. AGP 9
+      # REMOVED the global android.defaults.buildfeatures.buildconfig property and now
+      # fails configuration with EvalIssueException. Upstream's own tree still carries
+      # the line in gradle.properties, so it is dropped here. Safe: the two modules we
+      # compile declare buildConfig themselves (TMessagesProj and TMessagesProj_App),
+      # and no other compiled module (webrtc, jlatexmath) references BuildConfig.
+      - name: Drop gradle.properties option removed in AGP 9
+        run: |
+          set -e
+          cd telegram
+          if grep -q '^android\.defaults\.buildfeatures\.buildconfig=' gradle.properties; then
+            sed -i '/^android\.defaults\.buildfeatures\.buildconfig=/d' gradle.properties
+            echo "removed android.defaults.buildfeatures.buildconfig (rejected by AGP 9)"
+          else
+            echo "no android.defaults.buildfeatures.buildconfig line (fine for older sources)"
+          fi
 
       - name: Unique package id + private signing (Play Protect)
         env:
