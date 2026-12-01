@@ -334,6 +334,27 @@ jobs:
             echo "no android.defaults.buildfeatures.buildconfig line (fine for older sources)"
           fi
 
+      # mehran-a11y.patch also updates the twidget SUBMODULE pointer (21f54c1 ->
+      # 53603441, official commit "Say what a screen reader finds in a widget"),
+      # but git apply cannot change a submodule checkout, so the patched bridge
+      # ends up calling Renderer::accessibility_json() on a Renderer that lacks
+      # it and the native build fails with "no member named accessibility_json".
+      # Check the submodule out at the patched pointer explicitly. Both commits
+      # live in the official TelegramMessenger/twidget repo and 53603441 is
+      # 21f54c1 plus 277 lines in core/src/renderer.{h,cpp} and nothing else.
+      - name: Pin twidget submodule to the patched commit
+        run: |
+          set -e
+          SHA=$(awk '/^diff --git a\/TMessagesProj\/jni\/twidget\/twidget b\//{s=1} s && /^\+Subproject commit /{print $3; exit}' patches-repo/scripts/mehran-a11y.patch)
+          if [ -z "$SHA" ]; then
+            SHA=5360344127935e7ec9167e9e11119adbff6f4c49
+          fi
+          if git -C telegram/TMessagesProj/jni/twidget/twidget checkout -q "$SHA"; then
+            echo "twidget submodule pinned to $SHA"
+          else
+            echo "NOTE: twidget checkout at $SHA failed; keeping the upstream pin"
+          fi
+
       - name: Unique package id + private signing (Play Protect)
         env:
           A11Y_KEYSTORE_BASE64: ${{ secrets.A11Y_KEYSTORE_BASE64 }}
